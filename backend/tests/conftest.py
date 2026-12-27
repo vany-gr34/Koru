@@ -1,63 +1,80 @@
-"""Fake LLM so tests run offline and without an API key."""
+"""Tests run offline: a scripted language model, a fixed clock and a throwaway database.
+
+Set KORU_TEST_DATABASE_URL to an empty Postgres database to run the same tests there.
+"""
+
+import os
+from datetime import datetime
 
 import pytest
-from datetime import datetime, timezone
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
 
-from app.agent.state import ParsedWeek, RouteDecision, UnavailableChange
+from app import auth, planner
+from app.agent.llm import LLMUnavailable
+from app.agent.understand import Understood
+from app.config import settings
+from app.main import app
+
+WEDNESDAY = datetime(2026, 11, 25, 9, 0)
 
 
 @pytest.fixture(autouse=True)
-def scheduler_clock(monkeypatch):
-    """Keep existing whole-week tests independent of the real weekday."""
-    def freeze(instant):
-        class FixedDateTime(datetime):
-            @classmethod
-            def now(cls, tz=None):
-                return instant.astimezone(tz)
-
-        monkeypatch.setattr("app.agent.tools.scheduler.datetime", FixedDateTime)
-
-    freeze(datetime(2026, 11, 23, 0, tzinfo=timezone.utc))
-    return freeze
-
-
-class FakeStructured:
-    def __init__(self, schema, responses):
-        self.schema, self.responses = schema, responses
-
-    def invoke(self, prompt):
-        return self.responses[self.schema](prompt)
-
-
-class FakeLLM:
-    def __init__(self, responses):
-        self.responses = responses
-
-    def with_structured_output(self, schema):
-        return FakeStructured(schema, self.responses)
-
-
-def default_parse(prompt: str) -> ParsedWeek:
-    tasks = [
-        {"title": "Study for exam", "duration_hours": 6, "deadline_day": 3, "priority": 5},
-        {"title": "Report A", "duration_hours": 3, "deadline_day": 4, "priority": 4},
-        {"title": "Gym", "duration_hours": 1, "deadline_day": 6, "priority": 2},
-    ]
-    if "drop the huge task" not in prompt:
-        tasks.append({"title": "Huge task", "duration_hours": 80, "deadline_day": 1, "priority": 1})
-    return ParsedWeek.model_validate({"tasks": tasks, "blocked": [
-        {"day": 2, "start": "13:00", "end": "21:00", "label": "gone"}]})
-
-
-def default_route(prompt: str) -> RouteDecision:
-    return RouteDecision(intent="replan" if any(word in prompt.lower() for word in
-                         ("move", "unavailable")) else "plan_week")
+def database(monkeypatch, tmp_path):
+    url = os.environ.get("KORU_TEST_DATABASE_URL")
+    monkeypatch.setattr(settings, "database_url", url or f"sqlite:///{tmp_path}/test.db")
+    if url:
+        engine = create_engine(settings.sqlalchemy_url)
+        with engine.begin() as connection:
+            connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+        engine.dispose()
+    auth._failures.clear()
 
 
 @pytest.fixture
-def fake_llm(monkeypatch):
-    llm = FakeLLM({ParsedWeek: default_parse, RouteDecision: default_route,
-                   UnavailableChange: lambda prompt: UnavailableChange()})
-    for mod in ("app.agent.router", "app.agent.subgraphs.plan", "app.agent.subgraphs.replan"):
-        monkeypatch.setattr(f"{mod}.get_llm", lambda: llm)
-    return llm
+def clock(monkeypatch):
+    def set_to(moment):
+        monkeypatch.setattr(planner, "local_now", lambda account: moment)
+
+    set_to(WEDNESDAY)
+    return set_to
+
+
+@pytest.fixture
+def client(clock):
+    with TestClient(app) as c:
+        yield c
+
+
+def sign_up(client, email="lina@example.com"):
+    r = client.post("/api/signup", json={"email": email, "password": "a long password", "name": "Lina"})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+@pytest.fixture
+def lina(client):
+    sign_up(client)
+    return client
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """`model.says(...)` scripts the next answers; an exception means the model is down."""
+    class Model:
+        answers, prompts = [], []
+
+        def says(self, *answers):
+            self.answers = list(answers)
+
+        def ask(self, schema, prompt):
+            self.prompts.append(prompt)
+            answer = self.answers.pop(0)
+            if answer is None:
+                raise LLMUnavailable("down")
+            return Understood.model_validate(answer)
+
+    fake = Model()
+    fake.prompts = []
+    monkeypatch.setattr("app.agent.understand.ask", fake.ask)
+    return fake
